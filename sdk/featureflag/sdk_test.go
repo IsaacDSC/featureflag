@@ -49,7 +49,7 @@ func TestNewFeatureFlagSDK(t *testing.T) {
 				t.Error("client should not be nil")
 			}
 
-			if sdk.inMemoryFlags != nil {
+			if sdk.inMemoryFlags.Load() != nil {
 				t.Error("inMemoryFlags should be nil initially")
 			}
 		})
@@ -202,6 +202,17 @@ func TestFFResponse_Val(t *testing.T) {
 	}
 }
 
+func newTestSDK(ffDefault bool, flags map[string]Flag) *FeatureFlagSDK {
+	sdk := &FeatureFlagSDK{
+		host:      "http://localhost:8080",
+		ffDefault: ffDefault,
+	}
+	if flags != nil {
+		sdk.storeFlags(flags)
+	}
+	return sdk
+}
+
 func TestFeatureFlagSDK_GetFeatureFlag(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -265,7 +276,7 @@ func TestFeatureFlagSDK_GetFeatureFlag(t *testing.T) {
 			wantError: nil,
 		},
 		{
-			name: "should use balancer when strategy is enabled but no sessionID provided",
+			name: "should use sticky percent when strategy enabled but no sessionID",
 			inMemoryFlags: map[string]Flag{
 				"feature-with-strategy": {
 					Active:   true,
@@ -273,33 +284,13 @@ func TestFeatureFlagSDK_GetFeatureFlag(t *testing.T) {
 					Strategy: stg.Strategy[bool]{
 						WithStrategy: true,
 						Percent:      50,
-						QtdCall:      5,
 					},
 				},
 			},
 			ffDefault: false,
 			key:       "feature-with-strategy",
 			sessionID: nil,
-			wantBool:  true, // Balancer: Calculate()=5, QtdCall=5, 5<=5 = true
-			wantError: nil,
-		},
-		{
-			name: "should use balancer returning false when QtdCall is below threshold",
-			inMemoryFlags: map[string]Flag{
-				"feature-with-strategy": {
-					Active:   true,
-					FlagName: "feature-with-strategy",
-					Strategy: stg.Strategy[bool]{
-						WithStrategy: true,
-						Percent:      50,
-						QtdCall:      3,
-					},
-				},
-			},
-			ffDefault: true,
-			key:       "feature-with-strategy",
-			sessionID: nil,
-			wantBool:  false, // Balancer: Calculate()=5, QtdCall=3, 5<=3 = false
+			wantBool:  false, // hash(feature-with-strategy:) % 100 = 52 >= 50
 			wantError: nil,
 		},
 		{
@@ -314,7 +305,6 @@ func TestFeatureFlagSDK_GetFeatureFlag(t *testing.T) {
 							"session-123": true,
 						},
 						Percent: 50,
-						QtdCall: 5,
 					},
 				},
 			},
@@ -325,7 +315,7 @@ func TestFeatureFlagSDK_GetFeatureFlag(t *testing.T) {
 			wantError: nil,
 		},
 		{
-			name: "should validate strategy with sessionID - inactive case",
+			name: "should validate strategy with sessionID - presence wins",
 			inMemoryFlags: map[string]Flag{
 				"feature-strategy": {
 					Active:   true,
@@ -336,7 +326,6 @@ func TestFeatureFlagSDK_GetFeatureFlag(t *testing.T) {
 							"session-123": false,
 						},
 						Percent: 50,
-						QtdCall: 5,
 					},
 				},
 			},
@@ -347,43 +336,41 @@ func TestFeatureFlagSDK_GetFeatureFlag(t *testing.T) {
 			wantError: nil,
 		},
 		{
-			name: "should validate strategy with percent calculation",
+			name: "should validate sticky percent - inactive user",
 			inMemoryFlags: map[string]Flag{
-				"feature-percent": {
+				"flag-a": {
 					Active:   false,
-					FlagName: "feature-percent",
+					FlagName: "flag-a",
 					Strategy: stg.Strategy[bool]{
 						WithStrategy: true,
 						SessionsID:   map[string]bool{},
 						Percent:      50,
-						QtdCall:      5,
 					},
 				},
 			},
 			ffDefault: false,
-			key:       "feature-percent",
-			sessionID: []string{"new-session"},
-			wantBool:  true,
+			key:       "flag-a",
+			sessionID: []string{"user-1"}, // hash%100=88 >= 50
+			wantBool:  false,
 			wantError: nil,
 		},
 		{
-			name: "should validate strategy with percent calculation - inactive",
+			name: "should validate sticky percent - active user",
 			inMemoryFlags: map[string]Flag{
-				"feature-percent": {
+				"flag-a": {
 					Active:   true,
-					FlagName: "feature-percent",
+					FlagName: "flag-a",
 					Strategy: stg.Strategy[bool]{
 						WithStrategy: true,
 						SessionsID:   map[string]bool{},
 						Percent:      50,
-						QtdCall:      3,
 					},
 				},
 			},
 			ffDefault: false,
-			key:       "feature-percent",
-			sessionID: []string{"new-session"},
-			wantBool:  false,
+			key:       "flag-a",
+			sessionID: []string{"user-2"}, // hash%100=45 < 50
+			wantBool:  true,
 			wantError: nil,
 		},
 		{
@@ -399,7 +386,6 @@ func TestFeatureFlagSDK_GetFeatureFlag(t *testing.T) {
 							"session-2": false,
 						},
 						Percent: 50,
-						QtdCall: 5,
 					},
 				},
 			},
@@ -413,11 +399,7 @@ func TestFeatureFlagSDK_GetFeatureFlag(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			sdk := FeatureFlagSDK{
-				host:          "http://localhost:8080",
-				ffDefault:     tt.ffDefault,
-				inMemoryFlags: tt.inMemoryFlags,
-			}
+			sdk := newTestSDK(tt.ffDefault, tt.inMemoryFlags)
 
 			var result FFResponse
 			if tt.sessionID != nil {
@@ -438,19 +420,15 @@ func TestFeatureFlagSDK_GetFeatureFlag(t *testing.T) {
 }
 
 func TestFeatureFlagSDK_GetFeatureFlag_WithDefaultUsage(t *testing.T) {
-	sdk := FeatureFlagSDK{
-		host:      "http://localhost:8080",
-		ffDefault: true,
-		inMemoryFlags: map[string]Flag{
-			"existing-flag": {
-				Active:   false,
-				FlagName: "existing-flag",
-				Strategy: stg.Strategy[bool]{
-					WithStrategy: false,
-				},
+	sdk := newTestSDK(true, map[string]Flag{
+		"existing-flag": {
+			Active:   false,
+			FlagName: "existing-flag",
+			Strategy: stg.Strategy[bool]{
+				WithStrategy: false,
 			},
 		},
-	}
+	})
 
 	t.Run("should use WithDefault for non-existent flag", func(t *testing.T) {
 		result := sdk.GetFeatureFlag("non-existent")
@@ -911,7 +889,7 @@ func TestFilterChangedFlags(t *testing.T) {
 		}
 	})
 
-	t.Run("should preserve QtdCall when strategy is active", func(t *testing.T) {
+	t.Run("should use server flag when strategy fields change", func(t *testing.T) {
 		memoryFlags := map[string]Flag{
 			"flag1": {
 				Active:   true,
@@ -919,7 +897,6 @@ func TestFilterChangedFlags(t *testing.T) {
 				Strategy: stg.Strategy[bool]{
 					WithStrategy: true,
 					Percent:      50,
-					QtdCall:      7,
 				},
 			},
 		}
@@ -930,50 +907,15 @@ func TestFilterChangedFlags(t *testing.T) {
 				FlagName: "flag1",
 				Strategy: stg.Strategy[bool]{
 					WithStrategy: true,
-					Percent:      75, // Changed
-					QtdCall:      0,  // Server sends 0
+					Percent:      75,
 				},
 			},
 		}
 
 		changed := filterChangedFlags(serverFlags, memoryFlags)
 
-		// QtdCall should be preserved from memory
-		if changed["flag1"].Strategy.QtdCall != 7 {
-			t.Errorf("expected QtdCall to be preserved as 7, got %d", changed["flag1"].Strategy.QtdCall)
-		}
-	})
-
-	t.Run("should not preserve QtdCall when strategy becomes inactive", func(t *testing.T) {
-		memoryFlags := map[string]Flag{
-			"flag1": {
-				Active:   true,
-				FlagName: "flag1",
-				Strategy: stg.Strategy[bool]{
-					WithStrategy: true,
-					Percent:      50,
-					QtdCall:      7,
-				},
-			},
-		}
-
-		serverFlags := map[string]Flag{
-			"flag1": {
-				Active:   true,
-				FlagName: "flag1",
-				Strategy: stg.Strategy[bool]{
-					WithStrategy: false, // Strategy disabled
-					Percent:      50,
-					QtdCall:      0,
-				},
-			},
-		}
-
-		changed := filterChangedFlags(serverFlags, memoryFlags)
-
-		// QtdCall should not be preserved because strategy was disabled
-		if changed["flag1"].Strategy.QtdCall != 0 {
-			t.Errorf("expected QtdCall to be 0 when strategy becomes inactive, got %d", changed["flag1"].Strategy.QtdCall)
+		if changed["flag1"].Strategy.Percent != 75 {
+			t.Errorf("expected Percent 75 from server, got %v", changed["flag1"].Strategy.Percent)
 		}
 	})
 
@@ -1028,110 +970,92 @@ func TestFilterChangedFlags(t *testing.T) {
 	})
 }
 
-func TestFeatureFlagSDK_GetFeatureFlag_QtdCallIncrement(t *testing.T) {
-	t.Run("should increment QtdCall on sequential calls with balancer strategy", func(t *testing.T) {
-		// 90% percent means Calculate() = 1
-		// So QtdCall >= 1 returns true
-		// QtdCall = 0 -> false (0 < 1)
-		// QtdCall = 1 -> true (1 >= 1)
-		// QtdCall = 2 -> true (2 >= 1)
-		// etc.
-		sdk := &FeatureFlagSDK{
-			host:      "http://localhost:8080",
-			ffDefault: false,
-			inMemoryFlags: map[string]Flag{
-				"teste1": {
-					Active:   false,
-					FlagName: "teste1",
-					Strategy: stg.Strategy[bool]{
-						WithStrategy: true,
-						Percent:      90, // Calculate() = 1
-						QtdCall:      0,
-					},
+func TestFeatureFlagSDK_GetFeatureFlag_StickyPercent(t *testing.T) {
+	t.Run("same user stays sticky across sequential calls", func(t *testing.T) {
+		sdk := newTestSDK(false, map[string]Flag{
+			"teste1": {
+				Active:   false,
+				FlagName: "teste1",
+				Strategy: stg.Strategy[bool]{
+					WithStrategy: true,
+					Percent:      90,
 				},
 			},
-		}
+		})
 
-		expectedResults := []bool{
-			false, // QtdCall=0 before, Calculate()=1, 0 >= 1 = false, then QtdCall becomes 1
-			true,  // QtdCall=1 before, 1 >= 1 = true, then QtdCall becomes 2
-			true,  // QtdCall=2 before, 2 >= 1 = true, then QtdCall becomes 3
-			true,  // QtdCall=3 before, 3 >= 1 = true, then QtdCall becomes 4
-			true,  // QtdCall=4 before, 4 >= 1 = true, then QtdCall becomes 5
-		}
-
-		for i, expected := range expectedResults {
-			result := sdk.GetFeatureFlag("teste1")
-			if result.Bool != expected {
-				t.Errorf("Call %d: GetFeatureFlag() bool = %v, want %v (QtdCall=%d)",
-					i+1, result.Bool, expected, sdk.inMemoryFlags["teste1"].Strategy.QtdCall)
-			}
-		}
-
-		// Verify final QtdCall value
-		finalQtdCall := sdk.inMemoryFlags["teste1"].Strategy.QtdCall
-		if finalQtdCall != 5 {
-			t.Errorf("Final QtdCall = %d, want 5", finalQtdCall)
-		}
-	})
-
-	t.Run("should increment QtdCall with 10% percent (9 false then true)", func(t *testing.T) {
-		// 10% percent means Calculate() = 9
-		// QtdCall needs to be >= 9 to return true
-		sdk := &FeatureFlagSDK{
-			host:      "http://localhost:8080",
-			ffDefault: false,
-			inMemoryFlags: map[string]Flag{
-				"feature-10pct": {
-					Active:   false,
-					FlagName: "feature-10pct",
-					Strategy: stg.Strategy[bool]{
-						WithStrategy: true,
-						Percent:      10, // Calculate() = 9
-						QtdCall:      0,
-					},
-				},
-			},
-		}
-
-		// First 9 calls should return false, 10th and onwards should return true
-		for i := 1; i <= 11; i++ {
-			result := sdk.GetFeatureFlag("feature-10pct")
-			expected := i > 9 // true when i > 9 (calls 10 and 11)
-			if result.Bool != expected {
-				t.Errorf("Call %d: GetFeatureFlag() bool = %v, want %v", i, result.Bool, expected)
+		first := sdk.GetFeatureFlag("teste1", "user-stable")
+		for i := 0; i < 20; i++ {
+			result := sdk.GetFeatureFlag("teste1", "user-stable")
+			if result.Bool != first.Bool {
+				t.Fatalf("call %d: GetFeatureFlag() = %v, want sticky %v", i+1, result.Bool, first.Bool)
 			}
 		}
 	})
 
-	t.Run("should increment QtdCall with sessionID strategy", func(t *testing.T) {
-		sdk := &FeatureFlagSDK{
-			host:      "http://localhost:8080",
-			ffDefault: false,
-			inMemoryFlags: map[string]Flag{
-				"session-flag": {
-					Active:   false,
-					FlagName: "session-flag",
-					Strategy: stg.Strategy[bool]{
-						WithStrategy: true,
-						SessionsID:   map[string]bool{},
-						Percent:      90, // Calculate() = 1
-						QtdCall:      0,
-					},
+	t.Run("different users can get different sticky results", func(t *testing.T) {
+		sdk := newTestSDK(false, map[string]Flag{
+			"flag-a": {
+				Active:   false,
+				FlagName: "flag-a",
+				Strategy: stg.Strategy[bool]{
+					WithStrategy: true,
+					Percent:      50,
 				},
 			},
-		}
+		})
 
-		// With empty SessionsID, it falls back to percent calculation
-		// First call should be false, rest true
-		for i := 1; i <= 5; i++ {
-			result := sdk.GetFeatureFlag("session-flag", "any-session")
-			expected := i > 1
-			if result.Bool != expected {
-				t.Errorf("Call %d: GetFeatureFlag() bool = %v, want %v", i, result.Bool, expected)
-			}
+		user1 := sdk.GetFeatureFlag("flag-a", "user-1")
+		user2 := sdk.GetFeatureFlag("flag-a", "user-2")
+		if user1.Bool {
+			t.Error("user-1 should be outside 50% bucket")
+		}
+		if !user2.Bool {
+			t.Error("user-2 should be inside 50% bucket")
 		}
 	})
+}
+
+func TestFeatureFlagSDK_GetFeatureFlag_ConcurrentWithRefresh(t *testing.T) {
+	sdk := newTestSDK(false, map[string]Flag{
+		"race-flag": {
+			Active:   true,
+			FlagName: "race-flag",
+			Strategy: stg.Strategy[bool]{
+				WithStrategy: true,
+				Percent:      50,
+			},
+		},
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 1000; i++ {
+			next := map[string]Flag{
+				"race-flag": {
+					Active:   true,
+					FlagName: "race-flag",
+					Strategy: stg.Strategy[bool]{
+						WithStrategy: true,
+						Percent:      50,
+					},
+				},
+			}
+
+			// Simula o refresh: lê o estado atual do cache, calcula "changed",
+			// faz merge e só então troca o ponteiro do mapa.
+			// Isso teria causado concurrent map read/write no bug original
+			// (GetFeatureFlag atualizava inMemoryFlags enquanto refresh iterava/mergeava).
+			memoryFlags := sdk.loadFlags()
+			changedFlags := filterChangedFlags(next, memoryFlags)
+			sdk.storeFlags(mergeFlags(memoryFlags, next, changedFlags))
+		}
+	}()
+
+	for i := 0; i < 1000; i++ {
+		_ = sdk.GetFeatureFlag("race-flag", "user-1")
+	}
+	<-done
 }
 
 func TestMergeFlags(t *testing.T) {

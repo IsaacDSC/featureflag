@@ -1,6 +1,7 @@
 package strategy
 
 import (
+	"hash/fnv"
 	"math"
 )
 
@@ -10,7 +11,7 @@ type Strategy struct {
 	WithStrategy bool            `json:"with_strategy"`
 	SessionsID   map[string]bool `json:"session_id"`
 	Percent      float64         `json:"percent"`
-	QtdCall      uint            `json:"qtd_call"`
+	QtdCall      uint            `json:"qtd_call"` // deprecated: kept for wire compat; evaluation no longer uses it
 }
 
 /*
@@ -33,10 +34,28 @@ func (s *Strategy) SetQtdCall() {
 	}
 }
 
-// IsActiveWithStrategy -> This function return active or inactive by strategy
-func (s *Strategy) IsActiveWithStrategy(sessionID string) (output bool) {
+// StickyPercent returns whether flagName+userID falls in the rollout bucket.
+// The assignment is stable: the same pair always gets the same result.
+func (s *Strategy) StickyPercent(flagName, userID string) bool {
+	if s.Percent <= 0 {
+		return false
+	}
+	if s.Percent >= 100 {
+		return true
+	}
+
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(flagName))
+	_, _ = h.Write([]byte{':'})
+	_, _ = h.Write([]byte(userID))
+	return h.Sum32()%100 < uint32(s.Percent)
+}
+
+// IsActiveWithStrategy returns active/inactive for a session.
+// With a session whitelist, presence wins. Otherwise percent is sticky via hash(flag+userID).
+func (s *Strategy) IsActiveWithStrategy(flagName, sessionID string) (output bool) {
 	if len(s.SessionsID) == 0 {
-		return s.Calculate() <= s.QtdCall
+		return s.StickyPercent(flagName, sessionID)
 	}
 
 	if value, ok := s.SessionsID[sessionID]; ok {

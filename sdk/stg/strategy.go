@@ -2,6 +2,7 @@ package stg
 
 import (
 	"fmt"
+	"hash/fnv"
 	"math"
 )
 
@@ -9,7 +10,7 @@ type Strategy[T any] struct {
 	WithStrategy bool         `json:"with_strategy"`
 	SessionsID   map[string]T `json:"session_id"`
 	Percent      float64      `json:"percent"`
-	QtdCall      uint         `json:"qtd_call"`
+	QtdCall      uint         `json:"qtd_call"` // deprecated: kept for wire compat; evaluation no longer uses it
 }
 
 /*
@@ -49,10 +50,28 @@ func (s *Strategy[T]) Value(sessionID string) (output T) {
 	return s.SessionsID[fmt.Sprintf("%d", s.Calculate())]
 }
 
-// Bool -> This function return active or inactive by strategy
-func (s *Strategy[T]) StrategyBool(sessionID string) (output bool) {
+// StickyPercent returns whether flagName+userID falls in the rollout bucket.
+// The assignment is stable: the same pair always gets the same result.
+func (s *Strategy[T]) StickyPercent(flagName, userID string) bool {
+	if s.Percent <= 0 {
+		return false
+	}
+	if s.Percent >= 100 {
+		return true
+	}
+
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(flagName))
+	_, _ = h.Write([]byte{':'})
+	_, _ = h.Write([]byte(userID))
+	return h.Sum32()%100 < uint32(s.Percent)
+}
+
+// StrategyBool returns active/inactive for a session.
+// With a session whitelist, presence wins. Otherwise percent is sticky via hash(flag+userID).
+func (s *Strategy[T]) StrategyBool(flagName, sessionID string) (output bool) {
 	if len(s.SessionsID) == 0 {
-		return s.Calculate() <= s.QtdCall
+		return s.StickyPercent(flagName, sessionID)
 	}
 
 	if _, ok := s.SessionsID[sessionID]; ok {
@@ -62,9 +81,7 @@ func (s *Strategy[T]) StrategyBool(sessionID string) (output bool) {
 	return false
 }
 
-func (s *Strategy[T]) Balancer() bool {
-	isActive := s.Calculate() <= s.QtdCall
-	s.SetQtdCall()
-
-	return isActive
+// Balancer evaluates percent rollout without a user identity (anonymous bucket).
+func (s *Strategy[T]) Balancer(flagName string) bool {
+	return s.StickyPercent(flagName, "")
 }
