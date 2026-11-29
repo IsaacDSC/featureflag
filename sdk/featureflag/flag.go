@@ -18,12 +18,12 @@ func (ff Flag) Increment() Flag {
 }
 
 func (ff Flag) ValidateStrategy(sessionID string) Flag {
-	ff.Active = ff.Strategy.StrategyBool(sessionID)
+	ff.Active = ff.Strategy.StrategyBool(ff.FlagName, sessionID)
 	return ff
 }
 
 func (ff Flag) Balancer() Flag {
-	ff.Active = ff.Strategy.Balancer()
+	ff.Active = ff.Strategy.Balancer(ff.FlagName)
 	return ff
 }
 

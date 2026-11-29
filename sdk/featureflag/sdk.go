@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"sync/atomic"
 	"time"
 )
 
@@ -17,7 +18,7 @@ type FeatureFlagSDK struct {
 	ffDefault bool
 
 	sleeper       time.Duration
-	inMemoryFlags map[string]Flag
+	inMemoryFlags atomic.Pointer[map[string]Flag]
 }
 
 func NewFeatureFlagSDK(hostFF string, project string) *FeatureFlagSDK {
@@ -30,6 +31,17 @@ func (c *FeatureFlagSDK) WithEventualConsistency(time time.Duration) *FeatureFla
 	return c
 }
 
+func (ff *FeatureFlagSDK) storeFlags(flags map[string]Flag) {
+	ff.inMemoryFlags.Store(&flags)
+}
+
+func (ff *FeatureFlagSDK) loadFlags() map[string]Flag {
+	if p := ff.inMemoryFlags.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
 // Listenner carrega as flags do project na inicialização e mantém o cache em
 // memória atualizado via polling periódico (WithEventualConsistency define o
 // intervalo). A chamada bloqueia até o contexto ser cancelado, então normalmente
@@ -40,7 +52,7 @@ func (ff *FeatureFlagSDK) Listenner(ctx context.Context) (*FeatureFlagSDK, error
 		return nil, err
 	}
 
-	ff.inMemoryFlags = flags
+	ff.storeFlags(flags)
 
 	// Verificar se o servidor está acessível antes de iniciar o polling.
 	clientWithTimeout := &http.Client{Timeout: 5 * time.Second}
@@ -78,26 +90,28 @@ func (fr FFResponse) Val() bool {
 }
 
 func (ff *FeatureFlagSDK) GetFeatureFlag(key string, sessionID ...string) FFResponse {
-	flag, ok := ff.inMemoryFlags[key]
+	flags := ff.loadFlags()
+	if flags == nil {
+		return FFResponse{ff.ffDefault, ErrNotFoundFeatureFlag}
+	}
 
+	flag, ok := flags[key]
 	if !ok {
 		return FFResponse{ff.ffDefault, ErrNotFoundFeatureFlag}
 	}
 
-	usingStrategy := flag.IsUseStrategy()
-	if !usingStrategy {
+	if !flag.IsUseStrategy() {
 		return FFResponse{flag.Active, nil}
 	}
 
+	sid := ""
 	if len(sessionID) > 0 {
-		updatedFlag := flag.ValidateStrategy(sessionID[0]).Increment()
-		ff.inMemoryFlags[key] = updatedFlag
-		return FFResponse{updatedFlag.Active, nil}
+		sid = sessionID[0]
 	}
 
-	updatedFlag := flag.Balancer()
-	ff.inMemoryFlags[key] = updatedFlag
-	return FFResponse{updatedFlag.Active, nil}
+	// Evaluation is pure (sticky hash / session whitelist) — never mutates the shared map.
+	evaluated := flag.ValidateStrategy(sid)
+	return FFResponse{evaluated.Active, nil}
 }
 
 func (ff FeatureFlagSDK) getAllFlags(ctx context.Context) (map[string]Flag, error) {
@@ -150,7 +164,6 @@ func hasChanged(oldFlag, newFlag Flag) bool {
 
 // filterChangedFlags compares server flags with in-memory flags
 // and returns a map containing only the flags that were changed.
-// Preserves the local state (QtdCall) of existing flags when necessary.
 func filterChangedFlags(serverFlags, memoryFlags map[string]Flag) map[string]Flag {
 	changedFlags := make(map[string]Flag)
 
@@ -165,10 +178,6 @@ func filterChangedFlags(serverFlags, memoryFlags map[string]Flag) map[string]Fla
 
 		// Existing flag: check if changed
 		if hasChanged(memoryFlag, serverFlag) {
-			// Preserve local QtdCall if strategy is still active
-			if serverFlag.Strategy.WithStrategy && memoryFlag.Strategy.WithStrategy {
-				serverFlag.Strategy.QtdCall = memoryFlag.Strategy.QtdCall
-			}
 			changedFlags[flagName] = serverFlag
 		}
 	}
@@ -187,7 +196,7 @@ func mergeFlags(memoryFlags, serverFlags, changedFlags map[string]Flag) map[stri
 			// Flag was changed: use the new version
 			result[flagName] = changedFlag
 		} else if memoryFlag, existsInMemory := memoryFlags[flagName]; existsInMemory {
-			// Flag unchanged: keep in-memory version (preserves QtdCall)
+			// Flag unchanged: keep in-memory version
 			result[flagName] = memoryFlag
 		}
 	}
@@ -213,12 +222,11 @@ func (ff *FeatureFlagSDK) refresh(ctx context.Context) {
 				continue
 			}
 
-			// Filter only the flags that changed
-			changedFlags := filterChangedFlags(serverFlags, ff.inMemoryFlags)
+			memoryFlags := ff.loadFlags()
+			changedFlags := filterChangedFlags(serverFlags, memoryFlags)
 
 			if len(changedFlags) > 0 {
-				// Merge changed flags with in-memory flags
-				ff.inMemoryFlags = mergeFlags(ff.inMemoryFlags, serverFlags, changedFlags)
+				ff.storeFlags(mergeFlags(memoryFlags, serverFlags, changedFlags))
 				fmt.Printf("✅ %d flag(s) updated via refresh\n", len(changedFlags))
 			} else {
 				fmt.Println("ℹ️  No changes detected on refresh")

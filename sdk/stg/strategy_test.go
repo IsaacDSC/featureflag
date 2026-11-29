@@ -121,43 +121,78 @@ func TestStrategy_SetQtdCall(t *testing.T) {
 	}
 }
 
+func TestStrategy_StickyPercent(t *testing.T) {
+	s := &Strategy[bool]{Percent: 50}
+
+	t.Run("same user is stable across calls", func(t *testing.T) {
+		first := s.StickyPercent("flag-a", "user-1")
+		for i := 0; i < 20; i++ {
+			if got := s.StickyPercent("flag-a", "user-1"); got != first {
+				t.Fatalf("call %d: StickyPercent = %v, want stable %v", i+1, got, first)
+			}
+		}
+	})
+
+	t.Run("boundary percents", func(t *testing.T) {
+		zero := &Strategy[bool]{Percent: 0}
+		full := &Strategy[bool]{Percent: 100}
+		if zero.StickyPercent("any", "user") {
+			t.Error("0% should always be inactive")
+		}
+		if !full.StickyPercent("any", "user") {
+			t.Error("100% should always be active")
+		}
+	})
+
+	t.Run("different users can land in different buckets", func(t *testing.T) {
+		// Precomputed: user-1 -> 88 (off at 50%), user-2 -> 45 (on at 50%)
+		if s.StickyPercent("flag-a", "user-1") {
+			t.Error("user-1 should be outside 50% bucket for flag-a")
+		}
+		if !s.StickyPercent("flag-a", "user-2") {
+			t.Error("user-2 should be inside 50% bucket for flag-a")
+		}
+	})
+}
+
 func TestStrategy_Bool(t *testing.T) {
 	tests := []struct {
 		name      string
 		strategy  Strategy[bool]
+		flagName  string
 		sessionID string
 		want      bool
 	}{
 		{
-			name: "empty SessionsID map - should use percent calculation (qtdCall=5, percent=50%, calculate=5)",
+			name: "empty SessionsID - sticky percent inactive for this user",
 			strategy: Strategy[bool]{
 				WithStrategy: true,
 				SessionsID:   map[string]bool{},
 				Percent:      50,
-				QtdCall:      5,
 			},
-			sessionID: "session-123",
-			want:      true,
-		},
-		{
-			name: "empty SessionsID map - should use percent calculation (qtdCall=3, percent=50%, calculate=5)",
-			strategy: Strategy[bool]{
-				WithStrategy: true,
-				SessionsID:   map[string]bool{},
-				Percent:      50,
-				QtdCall:      3,
-			},
-			sessionID: "session-123",
+			flagName:  "flag-a",
+			sessionID: "user-1", // hash%100=88 >= 50
 			want:      false,
 		},
 		{
-			name: "nil SessionsID map - should use percent calculation",
+			name: "empty SessionsID - sticky percent active for this user",
+			strategy: Strategy[bool]{
+				WithStrategy: true,
+				SessionsID:   map[string]bool{},
+				Percent:      50,
+			},
+			flagName:  "flag-a",
+			sessionID: "user-2", // hash%100=45 < 50
+			want:      true,
+		},
+		{
+			name: "nil SessionsID - sticky percent with 100%",
 			strategy: Strategy[bool]{
 				WithStrategy: true,
 				SessionsID:   nil,
-				Percent:      30,
-				QtdCall:      7,
+				Percent:      100,
 			},
+			flagName:  "any-flag",
 			sessionID: "session-456",
 			want:      true,
 		},
@@ -170,13 +205,13 @@ func TestStrategy_Bool(t *testing.T) {
 					"session-def": false,
 				},
 				Percent: 50,
-				QtdCall: 5,
 			},
+			flagName:  "feature",
 			sessionID: "session-abc",
 			want:      true,
 		},
 		{
-			name: "sessionID exists and is false",
+			name: "sessionID exists (presence wins)",
 			strategy: Strategy[bool]{
 				WithStrategy: true,
 				SessionsID: map[string]bool{
@@ -184,8 +219,8 @@ func TestStrategy_Bool(t *testing.T) {
 					"session-def": false,
 				},
 				Percent: 50,
-				QtdCall: 5,
 			},
+			flagName:  "feature",
 			sessionID: "session-def",
 			want:      true,
 		},
@@ -198,52 +233,30 @@ func TestStrategy_Bool(t *testing.T) {
 					"session-def": false,
 				},
 				Percent: 50,
-				QtdCall: 5,
 			},
+			flagName:  "feature",
 			sessionID: "session-xyz",
 			want:      false,
 		},
 		{
-			name: "empty SessionsID map - 1% percent with qtdCall=10 (should be active)",
+			name: "empty SessionsID - 0% always inactive",
 			strategy: Strategy[bool]{
 				WithStrategy: true,
 				SessionsID:   map[string]bool{},
-				Percent:      1,
-				QtdCall:      10,
+				Percent:      0,
 			},
-			sessionID: "session-test",
-			want:      true,
-		},
-		{
-			name: "empty SessionsID map - 90% percent with qtdCall=1 (should be active)",
-			strategy: Strategy[bool]{
-				WithStrategy: true,
-				SessionsID:   map[string]bool{},
-				Percent:      90,
-				QtdCall:      1,
-			},
-			sessionID: "session-test",
-			want:      true,
-		},
-		{
-			name: "empty SessionsID map - 90% percent with qtdCall=0 (should be inactive)",
-			strategy: Strategy[bool]{
-				WithStrategy: true,
-				SessionsID:   map[string]bool{},
-				Percent:      90,
-				QtdCall:      0,
-			},
+			flagName:  "feature",
 			sessionID: "session-test",
 			want:      false,
 		},
 		{
-			name: "empty SessionsID map - 100% percent with qtdCall=0 (should be active)",
+			name: "empty SessionsID - 100% always active",
 			strategy: Strategy[bool]{
 				WithStrategy: true,
 				SessionsID:   map[string]bool{},
 				Percent:      100,
-				QtdCall:      0,
 			},
+			flagName:  "feature",
 			sessionID: "session-test",
 			want:      true,
 		},
@@ -251,9 +264,9 @@ func TestStrategy_Bool(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := tt.strategy.StrategyBool(tt.sessionID)
+			got := tt.strategy.StrategyBool(tt.flagName, tt.sessionID)
 			if got != tt.want {
-				t.Errorf("Bool() = %v, want %v", got, tt.want)
+				t.Errorf("StrategyBool() = %v, want %v", got, tt.want)
 			}
 		})
 	}
