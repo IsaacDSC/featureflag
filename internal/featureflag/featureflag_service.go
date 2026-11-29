@@ -82,9 +82,7 @@ func (ff Service) GetFeatureFlag(ctx context.Context, project, key string, sessi
 	}
 
 	if featureflag.IsUseStrategy() {
-		if err := ff.repository.SaveFF(ctx, project, featureflag.SetStrategy(sessionID).SetQtdCall()); err != nil {
-			return Entity{}, err
-		}
+		return featureflag.SetStrategy(sessionID), nil
 	}
 
 	return featureflag, nil
@@ -97,11 +95,7 @@ func (ff Service) GetFeatureFlagBySDK(ctx context.Context, project, key string, 
 	}
 
 	if featureflag.IsUseStrategy() {
-		if err := ff.repository.SaveFF(ctx, project, featureflag.SetStrategy(sessionID).SetQtdCall()); err != nil {
-			return false, err
-		}
-
-		return featureflag.Strategies.IsActiveWithStrategy(sessionID), nil
+		return featureflag.SetStrategy(sessionID).Active, nil
 	}
 
 	return featureflag.Active, nil

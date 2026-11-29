@@ -154,7 +154,7 @@ func TestFeatureflagService_GetFeatureFlag(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name: "should be return ff with strategy inactive",
+			name: "should be return ff with sticky percent strategy",
 			fields: fields{
 				repository: repository,
 			},
@@ -163,9 +163,6 @@ func TestFeatureflagService_GetFeatureFlag(t *testing.T) {
 				sessionID: "",
 				behavior: func(key string, sessionID string, featureflag Entity) {
 					repository.EXPECT().GetFF(gomock.Any(), gomock.Any(), key).Return(featureflag, nil)
-					featureflag.Strategies.QtdCall += 1
-					featureflag.Active = false
-					repository.EXPECT().SaveFF(gomock.Any(), gomock.Any(), featureflag).Return(nil)
 				},
 			},
 			want: Entity{
@@ -175,13 +172,14 @@ func TestFeatureflagService_GetFeatureFlag(t *testing.T) {
 					WithStrategy: true,
 					Percent:      50,
 				},
+				// sticky hash(teste2:) % 100 = 12 < 50 → active
 				Active:    true,
 				CreatedAt: time.Now(),
 			},
 			wantErr: false,
 		},
 		{
-			name: "should be return ff with strategy active",
+			name: "should be return ff with session whitelist strategy",
 			fields: fields{
 				repository: repository,
 			},
@@ -190,8 +188,6 @@ func TestFeatureflagService_GetFeatureFlag(t *testing.T) {
 				sessionID: "01J2BQ9Y19SHS6F6PMZQCH9Z70",
 				behavior: func(key string, sessionID string, featureflag Entity) {
 					repository.EXPECT().GetFF(gomock.Any(), gomock.Any(), key).Return(featureflag, nil)
-					featureflag.Strategies.QtdCall += 1
-					repository.EXPECT().SaveFF(gomock.Any(), gomock.Any(), featureflag).Return(nil)
 				},
 			},
 			want: Entity{
@@ -216,33 +212,6 @@ func TestFeatureflagService_GetFeatureFlag(t *testing.T) {
 				sessionID: "01J2BQ9Y19SHS6F6PMZQCH9Z70",
 				behavior: func(key string, sessionID string, featureflag Entity) {
 					repository.EXPECT().GetFF(gomock.Any(), gomock.Any(), key).Return(featureflag, errors.New("os read file error"))
-				},
-			},
-			want:    Entity{},
-			wantErr: true,
-		},
-		{
-			name: "should be return error to save ff with strategy",
-			fields: fields{
-				repository: repository,
-			},
-			args: args{
-				key:       "teste2",
-				sessionID: "01J2BQ9Y19SHS6F6PMZQCH9Z70",
-				behavior: func(key string, sessionID string, ff Entity) {
-					ff = Entity{
-						ID:       uuid.New(),
-						FlagName: "teste2",
-						Strategies: strategy.Strategy{
-							WithStrategy: true,
-							SessionsID:   map[string]bool{"01J2BQ9Y19SHS6F6PMZQCH9Z70": true},
-						},
-						Active:    true,
-						CreatedAt: time.Now(),
-					}
-					repository.EXPECT().GetFF(gomock.Any(), gomock.Any(), key).Return(ff, nil)
-					ff.Strategies.QtdCall += 1
-					repository.EXPECT().SaveFF(gomock.Any(), gomock.Any(), ff).Return(errors.New("os write error file"))
 				},
 			},
 			want:    Entity{},
